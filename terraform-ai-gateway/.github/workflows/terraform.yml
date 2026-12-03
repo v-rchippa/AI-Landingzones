@@ -1,0 +1,656 @@
+name: 02 - Swinerton AI Gateway Git Module - Terraform
+
+run-name: 02 Gateway | ${{ inputs.operation || (github.event_name == 'schedule' && 'drift' || 'validate') }} | ${{ inputs.environment || (github.event_name == 'schedule' && 'dev' || github.ref_name) }} | ${{ github.actor }}
+
+on:
+  schedule:
+    - cron: "43 7 * * 1-5"
+  pull_request:
+    paths:
+      - "**/*.tf"
+      - "**/*.tfvars"
+      - "**/*.hcl"
+      - "**/*.json"
+      - "**/requirements.in"
+      - "**/requirements.txt"
+      - "**/dependency-constraints.txt"
+      - "scripts/**"
+      - "logicapp-src/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "**/*.tf"
+      - "**/*.tfvars"
+      - "**/*.hcl"
+      - "**/*.json"
+      - "**/requirements.in"
+      - "**/requirements.txt"
+      - "**/dependency-constraints.txt"
+      - "scripts/**"
+      - "logicapp-src/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to plan or provision
+        required: true
+        type: choice
+        options: [dev]
+      operation:
+        description: Terraform operation
+        required: true
+        default: plan
+        type: choice
+        options: [plan, apply, drift]
+
+concurrency:
+  group: terraform-gateway-${{ github.event_name == 'schedule' && 'dev' || github.event.inputs.environment || github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+  TF_VERSION: 1.16.3
+  GITLEAKS_VERSION: 8.30.1
+
+# Default to no access; each job grants only what it needs.
+permissions: {}
+
+jobs:
+  validate:
+    name: 02 Gateway - Terraform validation
+    if: github.event_name != 'schedule' && inputs.operation != 'drift'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Pin third-party (and first-party) actions to a commit SHA, not a mutable
+      # tag, to guard against supply-chain tampering. The version is noted in a
+      # trailing comment for readability.
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive -diff
+
+      - name: Initialize without remote state
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Validate configuration
+        run: terraform validate
+
+      - name: Check root provider coverage
+        run: bash scripts/ci/check-root-providers.sh .
+
+      - name: Test Dev environment inputs (mocked, no Azure access)
+        run: terraform test -var-file=environments/dev/terraform.tfvars
+
+      - name: Test platform alerts without Azure access
+        shell: pwsh
+        run: ./scripts/Test-PlatformAlerts.ps1
+
+      - name: Test dependency and drift controls without Azure access
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/test-controls.sh
+
+  security:
+    name: 02 Gateway - Security scans
+    if: github.event_name != 'schedule' && inputs.operation != 'drift'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Initialize dependency inventory without remote state
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Scan Terraform configuration
+        if: ${{ !cancelled() }}
+        uses: bridgecrewio/checkov-action@29be5868bfa968f099ae80169f61f42887494b8f # v12.3133.0
+        with:
+          directory: .
+          framework: terraform
+          soft_fail: false
+
+      - name: Set up pinned dependency resolver
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.4"
+          enable-cache: false
+
+      - name: Verify committed Python dependency locks
+        run: |
+          set -euo pipefail
+          mkdir -p .terraform/ci/reports/dependencies
+          for suite in shared validation tools/azure-cli; do
+            directory="modules/terraform-ai-gateway-landing-zone/$suite"
+            candidate=".terraform/ci/reports/dependencies/${suite//\//-}-requirements.txt"
+            uv pip compile "$directory/requirements.in" \
+              --constraint "$directory/requirements.txt" \
+              --universal --python-version 3.11 --no-python-downloads \
+              --generate-hashes --quiet \
+              --output-file "$candidate"
+            if ! diff -u \
+              <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$directory/requirements.txt") \
+              <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$candidate"); then
+              echo "::error::Regenerate the $suite dependency lock after changing its inputs or constraints."
+              exit 1
+            fi
+          done
+
+      - name: Check notebook dependency environments without Azure access
+        run: |
+          set -euo pipefail
+          for python in 3.11 3.15; do
+            for suite in shared validation tools/azure-cli; do
+              directory="modules/terraform-ai-gateway-landing-zone/$suite"
+              environment=".terraform/ci/environments/$python-${suite//\//-}"
+              uv venv --python "$python" "$environment"
+              interpreter="$environment/bin/python"
+              uv pip install --python "$interpreter" --require-hashes \
+                --requirements "$directory/requirements.txt"
+              uv pip check --python "$interpreter"
+              if [[ "$suite" == tools/azure-cli ]]; then
+                AZURE_CORE_COLLECT_TELEMETRY=no "$environment/bin/az" --version
+                continue
+              fi
+              "$interpreter" -c '
+          import sys
+          sys.path.insert(0, "modules/terraform-ai-gateway-landing-zone/shared")
+          import requests, jsonref, dotenv, pandas, matplotlib, redis, msal, openai
+          import azure.ai.projects, azure.ai.agents, azure.identity, azure.mgmt.apimanagement
+          import mcp, autogen_core, autogen_agentchat, semantic_kernel
+          import utils, apimtools
+          print("Notebook dependency imports passed:", sys.version)
+          '
+              if [[ "$suite" == shared ]]; then
+                "$interpreter" -c 'import agent_framework'
+              fi
+            done
+          done
+
+      - name: Scan installed provider and application dependencies
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/dependency-scan.sh
+
+      - name: Preserve restricted dependency reports
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: gateway-dependency-reports
+          path: .terraform/ci/reports/dependencies/
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Scan for committed secrets
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Use the gitleaks CLI directly (not the gitleaks-action wrapper) to
+          # avoid that action's commercial-license requirement for private
+          # repositories. The CLI itself is open source (MIT).
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+
+          curl -sSL -o "$archive" "${base_url}/${archive}"
+          curl -sSL -o checksums.txt "${base_url}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${archive}\$" checksums.txt | sha256sum -c -
+
+          tar -xzf "$archive" gitleaks
+          ./gitleaks detect --source . --no-banner --redact
+
+  drift:
+    name: 02 Gateway - Read-only drift detection - ${{ inputs.environment || 'dev' }}
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'drift')
+    runs-on: ${{ vars.TERRAFORM_READONLY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    environment: ${{ inputs.environment || 'dev' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      REQUEST_ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+      STATE_RESOURCE_GROUP: ${{ vars.AZURE_STATE_RESOURCE_GROUP }}
+      STATE_STORAGE_ACCOUNT: ${{ vars.AZURE_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - name: Reject unsupported drift environments
+        run: |
+          if [[ "$REQUEST_ENVIRONMENT" != dev ]]; then
+            echo "::error::Drift detection supports Dev only."
+            exit 1
+          fi
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Detect drift without applying or changing firewalls
+        run: bash scripts/ci/detect-drift.sh gateway "$REQUEST_ENVIRONMENT"
+      - name: Preserve sanitized drift result only
+        if: always() && hashFiles('.terraform/ci/reports/drift/report.md') != ''
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: gateway-${{ inputs.environment || 'dev' }}-drift-report
+          path: .terraform/ci/reports/drift/report.md
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: error
+
+  # Runs for both the 'plan' and 'apply' operations: a standalone plan lets a
+  # diff be inspected with no corresponding apply, and an 'apply' operation
+  # always generates its plan here first, uploads it as an artifact, and
+  # hands off to the separate apply job below. Splitting plan and apply into
+  # separate jobs/environments means an approver reviews the actual plan
+  # diff (posted below and in the uploaded artifact) BEFORE approving the
+  # apply job, rather than approving blind before the plan even runs.
+  plan:
+    name: 02 Gateway - plan - ${{ inputs.environment }}
+    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'drift'
+    needs: [validate, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The azurerm provider lists resource providers for every subscription it connects to, which needs
+      # subscription-wide Reader on the Foundry and shared hub subscriptions. Dev keeps its existing
+      # behaviour; other environments skip that enhanced validation so the identity needs only the access it uses.
+      ARM_PROVIDER_ENHANCED_VALIDATION: ${{ inputs.environment == 'dev' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate pipeline configuration
+        shell: bash
+        env:
+          STATE_RESOURCE_GROUP: ${{ vars.AZURE_STATE_RESOURCE_GROUP }}
+          STATE_STORAGE_ACCOUNT: ${{ vars.AZURE_STATE_STORAGE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+
+          for variable_name in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID STATE_RESOURCE_GROUP STATE_STORAGE_ACCOUNT; do
+            if [[ -z "${!variable_name}" ]]; then
+              echo "Missing required GitHub Environment variable: ${variable_name#ARM_}"
+              exit 1
+            fi
+          done
+
+          backend_file="environments/${{ inputs.environment }}/backend.hcl"
+          expected_subscription_id="$ARM_SUBSCRIPTION_ID"
+          expected_resource_group="$STATE_RESOURCE_GROUP"
+          expected_storage_account="$STATE_STORAGE_ACCOUNT"
+          expected_container="tfstate"
+          expected_key="ai-gateway/${{ inputs.environment }}.tfstate"
+
+          if [[ "${{ inputs.environment }}" != dev ]]; then
+            echo "Unsupported environment: ${{ inputs.environment }}"
+            exit 1
+          fi
+
+          if [[ ! -f "$backend_file" ]]; then
+            echo "Backend configuration not found: $backend_file"
+            exit 1
+          fi
+
+          read_backend_value() {
+            local setting_name="$1"
+            sed -nE "s/^[[:space:]]*${setting_name}[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\1/p" "$backend_file"
+          }
+
+          actual_subscription_id="$(read_backend_value subscription_id)"
+          actual_resource_group="$(read_backend_value resource_group_name)"
+          actual_storage_account="$(read_backend_value storage_account_name)"
+          actual_container="$(read_backend_value container_name)"
+          actual_key="$(read_backend_value key)"
+
+          for comparison in \
+            "subscription_id|$expected_subscription_id|$actual_subscription_id" \
+            "resource_group_name|$expected_resource_group|$actual_resource_group" \
+            "storage_account_name|$expected_storage_account|$actual_storage_account" \
+            "container_name|$expected_container|$actual_container" \
+            "key|$expected_key|$actual_key"; do
+            IFS='|' read -r setting_name expected_value actual_value <<< "$comparison"
+            if [[ "$actual_value" != "$expected_value" ]]; then
+              echo "Unexpected $setting_name in $backend_file. Expected '$expected_value', found '$actual_value'."
+              exit 1
+            fi
+          done
+
+          {
+            echo "### Gateway Terraform execution"
+            echo "- Environment: \`${{ inputs.environment }}\`"
+            echo "- Operation: \`${{ inputs.operation }}\`"
+            echo "- Backend file: \`$backend_file\`"
+            echo "- State subscription: \`$actual_subscription_id\`"
+            echo "- State account: \`$actual_storage_account\`"
+            echo "- State key: \`$actual_key\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Block provisioning while placeholders remain
+        shell: bash
+        run: |
+          tfvars_file="environments/${{ inputs.environment }}/terraform.tfvars"
+
+          if grep -Eq 'REPLACE_|00000000-0000-0000-0000-000000000000' "$tfvars_file" "environments/${{ inputs.environment }}/backend.hcl"; then
+            echo "Replace all deployment placeholders before plan or apply."
+            exit 1
+          fi
+
+      - name: Initialize remote state
+        run: >-
+          terraform init
+          -reconfigure
+          -input=false
+          -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+
+      # kv_auto_detect_deployer_ip only adds this runner's IP to the Key
+      # Vault firewall as part of `terraform apply` — but `terraform plan`
+      # refreshes already-existing resources (e.g. a secret created by a
+      # prior apply) against the vault's CURRENT live firewall rules first,
+      # before any planned change is applied. On a second-or-later run, the
+      # previous run's allow-listed IP is gone (GitHub-hosted runners get a
+      # new ephemeral IP every time) and that refresh read 403s before
+      # Terraform ever gets a chance to update the firewall. Pre-flight the
+      # same allow-list update via Azure CLI, ahead of `terraform plan`, so
+      # the refresh itself succeeds. Idempotent and safe to skip when the
+      # vault doesn't exist yet (first-ever apply — Terraform will create it
+      # with the correct firewall rule already in place).
+      - name: Allow runner IP on Key Vault firewall (bootstrap)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tfvars_file="environments/${{ inputs.environment }}/terraform.tfvars"
+
+          auto_detect=$(sed -nE 's/^\s*kv_auto_detect_deployer_ip\s*=\s*(true|false).*/\1/p' "$tfvars_file")
+          if [[ "$auto_detect" != "true" ]]; then
+            echo "kv_auto_detect_deployer_ip is not enabled for ${{ inputs.environment }}; skipping."
+            exit 0
+          fi
+
+          key_vault_name=$(sed -nE 's/^\s*key_vault_name\s*=\s*"([^"]+)".*/\1/p' "$tfvars_file")
+          resource_group_name=$(sed -nE 's/^\s*resource_group_name\s*=\s*"([^"]+)".*/\1/p' "$tfvars_file")
+
+          if [[ -z "$key_vault_name" || -z "$resource_group_name" ]]; then
+            echo "key_vault_name/resource_group_name not explicitly set in $tfvars_file; module will generate a default name on first apply. Skipping pre-flight firewall update."
+            exit 0
+          fi
+
+          if ! az keyvault show --name "$key_vault_name" --resource-group "$resource_group_name" >/dev/null 2>&1; then
+            echo "Key Vault $key_vault_name does not exist yet (first apply) — Terraform will create it with the correct firewall rule. Skipping."
+            exit 0
+          fi
+
+          runner_ip="$(curl -fsS https://api.ipify.org)"
+          echo "Allowing runner IP ${runner_ip}/32 on Key Vault $key_vault_name firewall so 'terraform plan' can refresh existing secrets."
+          az keyvault network-rule add \
+            --name "$key_vault_name" \
+            --resource-group "$resource_group_name" \
+            --ip-address "${runner_ip}/32" \
+            --output none
+          # Firewall changes can take a few seconds to propagate.
+          sleep 15
+
+      - name: Create execution plan
+        run: >-
+          terraform plan
+          -input=false
+          -lock-timeout=5m
+          -out=tfplan
+          -var-file="environments/${{ inputs.environment }}/terraform.tfvars"
+          -var="subscription_id=${ARM_SUBSCRIPTION_ID}"
+
+      - name: Publish human-readable plan summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform show -no-color tfplan > plan-summary.txt || true
+          {
+            echo "### Gateway Terraform plan — ${{ inputs.environment }}"
+            echo '```diff'
+            # Truncate defensively; GITHUB_STEP_SUMMARY has a 1 MiB limit per step.
+            head -c 60000 plan-summary.txt
+            echo '```'
+            echo "Reviewers: open the \`tfplan-${{ inputs.environment }}\` artifact below for the full plan before approving the apply job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        if: inputs.operation == 'apply'
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+          # Plan files can contain sensitive resource values; keep the retention
+          # window short and rely on the GitHub artifact's existing repo-level
+          # access controls (same as code/Actions-logs access).
+          retention-days: 3
+          path: |
+            tfplan
+            plan-summary.txt
+
+  # Downloads the plan artifact produced by the plan job above and applies it
+  # exactly as approved — no fresh plan is generated here. Requires a GitHub
+  # Environment named "<environment>-apply" (e.g. "prod-apply") configured in
+  # repo Settings > Environments with required reviewers and the same
+  # AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID variables as the
+  # "<environment>" environment used by the plan job above. This gate requires
+  # manual approval of the already-generated plan diff before apply starts.
+  apply:
+    name: 02 Gateway - apply - ${{ inputs.environment }}
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
+    needs: [plan, validate, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: ${{ inputs.environment }}-apply
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_PROVIDER_ENHANCED_VALIDATION: ${{ inputs.environment == 'dev' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Initialize remote state
+        run: >-
+          terraform init
+          -reconfigure
+          -input=false
+          -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+
+      # kv_auto_detect_deployer_ip only adds this runner's IP to the Key
+      # Vault firewall as part of `terraform apply` — but the drift check
+      # below (and `terraform apply` itself) refreshes/reads already-existing
+      # resources (e.g. a secret created by a prior apply) against the
+      # vault's CURRENT live firewall rules first, before any planned change
+      # is applied. The plan job's own firewall pre-flight only allow-listed
+      # ITS runner's IP, which is different from this apply job's runner.
+      # Pre-flight the same allow-list update via Azure CLI, ahead of any
+      # Terraform state read in this job, so those reads succeed. Idempotent
+      # and safe to skip when the vault doesn't exist yet (first-ever apply —
+      # Terraform will create it with the correct firewall rule already in
+      # place).
+      - name: Allow runner IP on Key Vault firewall (bootstrap)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tfvars_file="environments/${{ inputs.environment }}/terraform.tfvars"
+
+          auto_detect=$(sed -nE 's/^\s*kv_auto_detect_deployer_ip\s*=\s*(true|false).*/\1/p' "$tfvars_file")
+          if [[ "$auto_detect" != "true" ]]; then
+            echo "kv_auto_detect_deployer_ip is not enabled for ${{ inputs.environment }}; skipping."
+            exit 0
+          fi
+
+          key_vault_name=$(sed -nE 's/^\s*key_vault_name\s*=\s*"([^"]+)".*/\1/p' "$tfvars_file")
+          resource_group_name=$(sed -nE 's/^\s*resource_group_name\s*=\s*"([^"]+)".*/\1/p' "$tfvars_file")
+
+          if [[ -z "$key_vault_name" || -z "$resource_group_name" ]]; then
+            echo "key_vault_name/resource_group_name not explicitly set in $tfvars_file; module will generate a default name on first apply. Skipping pre-flight firewall update."
+            exit 0
+          fi
+
+          if ! az keyvault show --name "$key_vault_name" --resource-group "$resource_group_name" >/dev/null 2>&1; then
+            echo "Key Vault $key_vault_name does not exist yet (first apply) — Terraform will create it with the correct firewall rule. Skipping."
+            exit 0
+          fi
+
+          runner_ip="$(curl -fsS https://api.ipify.org)"
+          echo "Allowing runner IP ${runner_ip}/32 on Key Vault $key_vault_name firewall so this job's Terraform reads can succeed."
+          az keyvault network-rule add \
+            --name "$key_vault_name" \
+            --resource-group "$resource_group_name" \
+            --ip-address "${runner_ip}/32" \
+            --output none
+          # Firewall changes can take a few seconds to propagate.
+          sleep 15
+
+      # Re-check actual Azure state against Terraform state immediately before
+      # applying the saved plan artifact. If something changed out-of-band
+      # between plan approval and this apply run (manual portal edit, another
+      # pipeline run, etc.), the saved plan may no longer be safe to apply
+      # as-is — fail fast and require a fresh plan + re-approval instead of
+      # blindly applying stale deltas on top of unexpected drift.
+      #
+      # Skipped when the state file has zero tracked resources (i.e. this is
+      # the environment's first-ever apply). `terraform plan -refresh-only`
+      # only refreshes resources that already exist in state; on an empty
+      # state it has nothing to compare, and locals that statically index
+      # into not-yet-created count/for_each resources (e.g. resource[0]) can
+      # fail with "Invalid index" even though the real apply would succeed.
+      # There is no drift to detect yet when nothing has been created.
+      #
+      # Any refresh error blocks apply: an incomplete check cannot prove the
+      # approved plan is still safe. Fix the error and generate a fresh plan.
+      - name: Detect state drift before apply
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          resource_count=$(terraform state list | wc -l)
+          if [ "$resource_count" -eq 0 ]; then
+            echo "No resources found in state — this is the first apply for this environment. Skipping refresh-only drift check (nothing to detect drift against yet)."
+            exit 0
+          fi
+
+          set +e
+          terraform plan -refresh-only -input=false -lock-timeout=5m -detailed-exitcode \
+            -var-file="environments/${{ inputs.environment }}/terraform.tfvars" \
+            -var="subscription_id=${ARM_SUBSCRIPTION_ID}"
+          exit_code=$?
+          set -e
+
+          if [ "$exit_code" -eq 2 ]; then
+            echo "::error::Azure resources have drifted from Terraform state since the approved plan was generated. Re-run the plan job, re-review the new diff, and re-approve before applying."
+            exit 1
+          elif [ "$exit_code" -ne 0 ]; then
+            echo "::error::terraform plan -refresh-only failed (exit code $exit_code). Drift verification is incomplete; fix the error and generate a fresh plan before approving apply."
+            exit 1
+          fi
+
+      - name: Apply approved plan
+        run: terraform apply -auto-approve tfplan
+
+      # Defense-in-depth for APIM's "create public, then PATCH private" flow
+      # (see modules/.../apim/main.tf: Azure rejects
+      # publicNetworkAccess=Disabled at initial activation). The PATCH is a
+      # tracked Terraform resource so a failed PATCH already fails this apply,
+      # but this step independently confirms the live Azure setting matches
+      # the desired tfvars value as a second, out-of-band check.
+      - name: Verify APIM public network access matches desired state
+        shell: bash
+        run: |
+          set -euo pipefail
+          apim_name=$(terraform output -raw apim_name)
+          if [ -z "$apim_name" ]; then
+            echo "apim_name output is empty (enable_apim_gateway=false for this environment) — no live APIM resource to verify, skipping."
+            exit 0
+          fi
+
+          desired_enabled=$(grep -E '^\s*apim_v2_public_network_access\s*=' "environments/${{ inputs.environment }}/terraform.tfvars" | sed -E 's/.*=\s*(true|false).*/\1/')
+
+          if [ -z "$desired_enabled" ]; then
+            echo "No apim_v2_public_network_access setting in tfvars (non-V2 SKU or module default) — skipping verification."
+            exit 0
+          fi
+
+          resource_group=$(terraform output -raw resource_group_name)
+          actual=$(az apim show --name "$apim_name" --resource-group "$resource_group" --query "publicNetworkAccess" -o tsv)
+
+          desired="Disabled"
+          if [ "$desired_enabled" = "true" ]; then desired="Enabled"; fi
+
+          if [ "$actual" != "$desired" ]; then
+            echo "::error::APIM '$apim_name' publicNetworkAccess is '$actual' but environments/${{ inputs.environment }}/terraform.tfvars declares apim_v2_public_network_access=$desired_enabled (expected '$desired'). The post-activation PATCH may not have taken effect."
+            exit 1
+          fi
+
+          echo "Verified: APIM '$apim_name' publicNetworkAccess='$actual' matches desired state."

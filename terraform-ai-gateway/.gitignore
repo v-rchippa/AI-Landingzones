@@ -1,0 +1,12 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+# NOTE: do NOT ignore "terraform.tfvars" here — environments/*/terraform.tfvars
+# is the committed source of truth the CI pipeline reads via -var-file. A bare
+# "terraform.tfvars" pattern matches that filename at any depth and would
+# silently exclude environments/dev/terraform.tfvars and
+# environments/prod/terraform.tfvars from version control, breaking the
+# pipeline's "-var-file=environments/<env>/terraform.tfvars" step.

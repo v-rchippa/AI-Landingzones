@@ -1,0 +1,3 @@
+# Install Azure CLI separately from the notebook/lab SDK environments.
+-c ../../dependency-constraints.txt
+azure-cli>=2.91.0

@@ -1,0 +1,2 @@
+# Backend values are supplied with -backend-config from environments/<env>/backend.hcl.
+# Authentication uses the Azure CLI locally or OIDC/workload identity in CI.

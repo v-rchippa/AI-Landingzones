@@ -1,0 +1,18 @@
+variable "resource_group_name" { type = string }
+variable "resource_group_id" { type = string }
+variable "location" { type = string }
+variable "tags" { type = map(string) }
+variable "environment_name" { type = string }
+variable "random_suffix" { type = string }
+variable "name" {
+  description = "API Center service name. Leave empty for auto-generated (apic-<environment_name>-<random_suffix>)."
+  type        = string
+  default     = ""
+}
+variable "enable_api_center" { type = bool }
+variable "api_center_sku" { type = string }
+variable "apic_location" { type = string }
+variable "managed_identity_principal_id" { type = string }
+variable "subnet_id" { type = string }
+variable "vnet_id" { type = string }
+variable "dns_zone_ids" { type = map(string) }

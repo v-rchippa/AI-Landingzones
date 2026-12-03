@@ -1,0 +1,51 @@
+# Checkov configuration for the Swinerton AI Foundry landing zone.
+#
+# Loaded by the "validate" job in .github/workflows/terraform.yml via the
+# checkov-action "config_file" input. Keep this file in sync with
+# teraform-ai-gateway/.checkov.yaml for consistent policy across both
+# landing-zone repos.
+
+skip-check:
+  # CKV_TF_1: "Ensure Terraform module sources use a commit hash"
+  # All first-party and vendored AVM modules in this repo are sourced from
+  # the public Terraform Registry (source = "Azure/...", version = "x.y.z"),
+  # which is Microsoft's officially recommended AVM consumption pattern.
+  # Registry sources have no git commit-hash equivalent to pin against, so
+  # this check is structurally inapplicable here; the registry version pin
+  # is the supply-chain control already in place.
+  - CKV_TF_1
+  # CKV_GHA_7: "GitHub Actions workflow_dispatch inputs MUST be empty"
+  # Our workflow_dispatch inputs (environment, operation) are both
+  # `type: choice` with a fixed, hard-coded `options` list (no freeform
+  # text), so they cannot affect the build entry point or source location.
+  # This is the documented safe pattern for this check; constrained choice
+  # inputs are required for the dev/prod + plan/apply gating this pipeline
+  # implements.
+  - CKV_GHA_7
+
+skip-path:
+  # Upstream AVM module example/test scaffolding. These standalone example
+  # configurations (their own root main.tf files) ship with the vendored
+  # modules for documentation/demo purposes, are maintained by Microsoft,
+  # are never invoked by our root main.tf, and are not part of what gets
+  # deployed. Scanning them only surfaces noise from someone else's sample
+  # code (unpinned demo module sources, intentionally public demo key
+  # vaults, subnets without NSGs, etc.).
+  #
+  # NOTE: a single "." is used in place of the path separator below instead
+  # of a literal "/" so these patterns match both forward-slash paths
+  # (Linux CI runners) and backslash paths (local Windows Checkov runs).
+  - "modules.avm-ptn-aiml-ai-foundry.examples..*"
+  - "modules.avm-ptn-aiml-ai-foundry.tests..*"
+  - "modules.terraform-azurerm-avm-ptn-aiml-landing-zone.examples..*"
+  - "modules.terraform-azurerm-avm-ptn-aiml-landing-zone.tests..*"
+  # example_hub_vnet is a demo helper module referenced only from the
+  # landing-zone module's own examples above, never from our root main.tf.
+  - "modules.terraform-azurerm-avm-ptn-aiml-landing-zone.modules.example_hub_vnet..*"
+  # Upstream AVM modules ship their own CI/CD workflows (PR checks, issue
+  # triage, release automation) for use in their own upstream repos. These
+  # are vendored alongside the module source but are never executed by, or
+  # relevant to, our own CI/CD — only our root .github/workflows/terraform.yml
+  # runs in this repo's Actions.
+  - "modules.avm-ptn-aiml-ai-foundry..github..*"
+  - "modules.terraform-azurerm-avm-ptn-aiml-landing-zone..github..*"

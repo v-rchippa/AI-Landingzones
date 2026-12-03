@@ -1,0 +1,419 @@
+name: 01 - Swinerton AI Foundry Landing Zone - Terraform
+
+run-name: 01 Foundry | ${{ inputs.operation || (github.event_name == 'schedule' && 'drift' || 'validate') }} | ${{ inputs.environment || (github.event_name == 'schedule' && 'dev' || github.ref_name) }} | ${{ github.actor }}
+
+on:
+  schedule:
+    - cron: "23 7 * * 1-5"
+  pull_request:
+    paths:
+      - "**/*.tf"
+      - "**/*.tfvars"
+      - "**/*.hcl"
+      - "**/*.tftest.hcl"
+      - "scripts/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "**/*.tf"
+      - "**/*.tfvars"
+      - "**/*.hcl"
+      - "**/*.tftest.hcl"
+      - "scripts/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to plan or provision
+        required: true
+        type: choice
+        options: [dev]
+      operation:
+        description: Terraform operation
+        required: true
+        default: plan
+        type: choice
+        options: [plan, apply, drift]
+
+concurrency:
+  group: terraform-foundry-${{ github.event_name == 'schedule' && 'dev' || github.event.inputs.environment || github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+  TF_VERSION: 1.16.3
+  GITLEAKS_VERSION: 8.30.1
+
+# Default to no access; each job grants only what it needs.
+permissions: {}
+
+jobs:
+  validate:
+    name: 01 Foundry - Terraform validation
+    if: github.event_name != 'schedule' && inputs.operation != 'drift'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Pin third-party (and first-party) actions to a commit SHA, not a mutable
+      # tag, to guard against supply-chain tampering. The version is noted in a
+      # trailing comment for readability.
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive -diff
+
+      - name: Initialize without remote state
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Validate configuration
+        run: terraform validate
+
+      - name: Test P3 network inputs without Azure access
+        shell: pwsh
+        run: ./scripts/Test-P3NetworkInputs.ps1
+
+      - name: Test workload subnet without Azure access
+        shell: pwsh
+        run: ./scripts/Test-WorkloadNetwork.ps1
+
+      - name: Test workload diagnostic coverage without Azure access
+        shell: pwsh
+        run: ./scripts/Test-WorkloadDiagnostics.ps1
+
+      - name: Test Key Vault SKU and firewall public IP wiring without Azure access
+        shell: pwsh
+        run: ./scripts/Test-DeploymentWiring.ps1
+
+      - name: Test platform alerts without Azure access
+        shell: pwsh
+        run: ./scripts/Test-PlatformAlerts.ps1
+
+      - name: Test dependency and drift controls without Azure access
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/test-controls.sh
+
+  security:
+    name: 01 Foundry - Security scans
+    if: github.event_name != 'schedule' && inputs.operation != 'drift'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Initialize dependency inventory without remote state
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Scan Terraform configuration
+        if: ${{ !cancelled() }}
+        uses: bridgecrewio/checkov-action@29be5868bfa968f099ae80169f61f42887494b8f # v12.3133.0
+        with:
+          directory: .
+          framework: terraform
+          config_file: .checkov.yaml
+          soft_fail: false
+
+      - name: Scan installed provider and application dependencies
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/dependency-scan.sh
+
+      - name: Preserve restricted dependency reports
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: foundry-dependency-reports
+          path: .terraform/ci/reports/dependencies/
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Scan for committed secrets
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Use the gitleaks CLI directly (not the gitleaks-action wrapper) to
+          # avoid that action's commercial-license requirement for private
+          # repositories. The CLI itself is open source (MIT).
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+
+          curl -sSL -o "$archive" "${base_url}/${archive}"
+          curl -sSL -o checksums.txt "${base_url}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${archive}\$" checksums.txt | sha256sum -c -
+
+          tar -xzf "$archive" gitleaks
+          ./gitleaks detect --source . --no-banner --redact
+
+  drift:
+    name: 01 Foundry - Read-only drift detection - ${{ inputs.environment || 'dev' }}
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'drift')
+    runs-on: ${{ vars.TERRAFORM_READONLY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    environment: ${{ inputs.environment || 'dev' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      REQUEST_ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+      STATE_RESOURCE_GROUP: ${{ vars.AZURE_STATE_RESOURCE_GROUP }}
+      STATE_STORAGE_ACCOUNT: ${{ vars.AZURE_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - name: Reject unsupported drift environments
+        run: |
+          if [[ "$REQUEST_ENVIRONMENT" != dev ]]; then
+            echo "::error::Drift detection supports Dev only."
+            exit 1
+          fi
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Detect drift without applying or changing firewalls
+        run: bash scripts/ci/detect-drift.sh foundry "$REQUEST_ENVIRONMENT"
+      - name: Preserve sanitized drift result only
+        if: always() && hashFiles('.terraform/ci/reports/drift/report.md') != ''
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: foundry-${{ inputs.environment || 'dev' }}-drift-report
+          path: .terraform/ci/reports/drift/report.md
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: error
+
+  plan:
+    name: 01 Foundry - plan - ${{ inputs.environment }}
+    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'drift'
+    needs: [validate, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The azurerm provider lists resource providers for every subscription it connects to, which needs
+      # subscription-wide Reader on the shared hub. Dev keeps its existing behaviour; other environments
+      # skip that enhanced validation so the identity needs only the access it uses.
+      ARM_PROVIDER_ENHANCED_VALIDATION: ${{ inputs.environment == 'dev' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate pipeline configuration
+        shell: bash
+        env:
+          STATE_RESOURCE_GROUP: ${{ vars.AZURE_STATE_RESOURCE_GROUP }}
+          STATE_STORAGE_ACCOUNT: ${{ vars.AZURE_STATE_STORAGE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+
+          for variable_name in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID STATE_RESOURCE_GROUP STATE_STORAGE_ACCOUNT; do
+            if [[ -z "${!variable_name}" ]]; then
+              echo "Missing required GitHub Environment variable: ${variable_name#ARM_}"
+              exit 1
+            fi
+          done
+
+          backend_file="environments/${{ inputs.environment }}/backend.hcl"
+          expected_subscription_id="$ARM_SUBSCRIPTION_ID"
+          expected_resource_group="$STATE_RESOURCE_GROUP"
+          expected_storage_account="$STATE_STORAGE_ACCOUNT"
+          expected_container="tfstate"
+          expected_key="ai-foundry/${{ inputs.environment }}.tfstate"
+
+          if [[ "${{ inputs.environment }}" != dev ]]; then
+            echo "Unsupported environment: ${{ inputs.environment }}"
+            exit 1
+          fi
+
+          if [[ ! -f "$backend_file" ]]; then
+            echo "Backend configuration not found: $backend_file"
+            exit 1
+          fi
+
+          read_backend_value() {
+            local setting_name="$1"
+            sed -nE "s/^[[:space:]]*${setting_name}[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\1/p" "$backend_file"
+          }
+
+          actual_subscription_id="$(read_backend_value subscription_id)"
+          actual_resource_group="$(read_backend_value resource_group_name)"
+          actual_storage_account="$(read_backend_value storage_account_name)"
+          actual_container="$(read_backend_value container_name)"
+          actual_key="$(read_backend_value key)"
+
+          for comparison in \
+            "subscription_id|$expected_subscription_id|$actual_subscription_id" \
+            "resource_group_name|$expected_resource_group|$actual_resource_group" \
+            "storage_account_name|$expected_storage_account|$actual_storage_account" \
+            "container_name|$expected_container|$actual_container" \
+            "key|$expected_key|$actual_key"; do
+            IFS='|' read -r setting_name expected_value actual_value <<< "$comparison"
+            if [[ "$actual_value" != "$expected_value" ]]; then
+              echo "Unexpected $setting_name in $backend_file. Expected '$expected_value', found '$actual_value'."
+              exit 1
+            fi
+          done
+
+          {
+            echo "### Foundry Terraform execution"
+            echo "- Environment: \`${{ inputs.environment }}\`"
+            echo "- Operation: \`${{ inputs.operation }}\`"
+            echo "- Backend file: \`$backend_file\`"
+            echo "- State subscription: \`$actual_subscription_id\`"
+            echo "- State account: \`$actual_storage_account\`"
+            echo "- State key: \`$actual_key\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Block provisioning while placeholders remain
+        shell: bash
+        run: |
+          if grep -Eq 'REPLACE_|00000000-0000-0000-0000-000000000000' "environments/${{ inputs.environment }}/terraform.tfvars" "environments/${{ inputs.environment }}/backend.hcl"; then
+            echo "Replace all deployment placeholders before plan or apply."
+            exit 1
+          fi
+
+      - name: Initialize remote state
+        run: >-
+          terraform init
+          -reconfigure
+          -input=false
+          -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+
+      - name: Create execution plan
+        run: >-
+          terraform plan
+          -input=false
+          -lock-timeout=5m
+          -out=tfplan
+          -var-file="environments/${{ inputs.environment }}/terraform.tfvars"
+          -var="subscription_id=${ARM_SUBSCRIPTION_ID}"
+
+      - name: Publish human-readable plan summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform show -no-color tfplan > plan-summary.txt
+          {
+            echo "### Foundry Terraform plan — ${{ inputs.environment }}"
+            echo '```diff'
+            # Truncate defensively; GITHUB_STEP_SUMMARY has a 1 MiB limit per step.
+            head -c 60000 plan-summary.txt
+            echo '```'
+            echo "Reviewers: open the \`tfplan-${{ inputs.environment }}\` artifact below for the full plan before approving the apply job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+          # Plan files can contain sensitive resource values; keep the retention
+          # window short and rely on the GitHub artifact's existing repo-level
+          # access controls (same as code/Actions-logs access).
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            tfplan
+            plan-summary.txt
+
+  apply:
+    name: 01 Foundry - apply - ${{ inputs.environment }}
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
+    needs: [plan, validate, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Requires a GitHub Environment named "<environment>-apply" (e.g. "prod-apply")
+    # configured in repo Settings > Environments with required reviewers and the
+    # same AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID variables as
+    # the "<environment>" environment used by the plan job above. Splitting plan
+    # and apply into separate environments means an approver reviews the actual
+    # plan diff (posted above and in the uploaded artifact) BEFORE approving the
+    # apply job, rather than approving blind before the plan even runs.
+    environment: ${{ inputs.environment }}-apply
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_PROVIDER_ENHANCED_VALIDATION: ${{ inputs.environment == 'dev' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Initialize remote state
+        run: >-
+          terraform init
+          -reconfigure
+          -input=false
+          -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+
+      - name: Apply approved plan
+        run: terraform apply -auto-approve tfplan

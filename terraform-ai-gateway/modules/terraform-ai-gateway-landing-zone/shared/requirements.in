@@ -1,0 +1,40 @@
+# Direct dependencies for the labs. Compile this file to requirements.txt;
+# install the generated requirements.txt rather than this input file.
+# Python 3.11+ is required by the supported security fixes.
+-c ../dependency-constraints.txt
+
+# Do not include azure-functions-worker in this file
+# The Python Worker is managed by the Azure Functions platform
+# Manually managing azure-functions-worker may cause unexpected issues
+
+requests
+jsonref
+python-dotenv
+pandas
+matplotlib
+redis
+msal
+openai
+openai[realtime]
+azure-identity
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-instrumentation-openai-v2
+azure-monitor-opentelemetry
+azure-monitor-ingestion
+azure-ai-projects
+azure-ai-agents
+azure-ai-inference[prompts]
+azure-search-documents
+azure-functions
+azure-mgmt-apimanagement
+
+# MCP Labs
+mcp
+autogen-core 
+autogen-ext[openai,azure,mcp] 
+autogen-agentchat
+semantic-kernel[mcp]>=1.39.4
+
+# Agent Framework
+agent-framework>=1.0.0
